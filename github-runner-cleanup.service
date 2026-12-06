@@ -1,0 +1,11 @@
+[Unit]
+Description=Free disk space on the GitHub runner box
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/github-runner-cleanup
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=1h

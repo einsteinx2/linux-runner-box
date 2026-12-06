@@ -1,0 +1,11 @@
+[Unit]
+Description=Free disk space on the GitHub runner box once a day
+
+[Timer]
+OnCalendar=*-*-* 04:30
+RandomizedDelaySec=30min
+Persistent=true
+Unit=github-runner-cleanup.service
+
+[Install]
+WantedBy=timers.target

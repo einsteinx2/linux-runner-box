@@ -3,7 +3,9 @@
 #
 # Asks GitHub which of our self-hosted runners are "offline" and restarts their
 # systemd services. This catches the stuck state where Runner.Listener is alive
-# locally but has lost its session with GitHub.
+# locally but has lost its session with GitHub. It also runs the disk check of
+# github-runner-cleanup, which warns and starts the emergency cleanup when free
+# space is low.
 #
 # Installed by setup-runner-linux.sh as /usr/local/sbin/github-runner-watchdog
 # and run as root by github-runner-watchdog.timer every two minutes.
@@ -20,6 +22,11 @@ log() { logger -t github-runner-watchdog "$*"; }
 mkdir -p "$STATE_DIR"
 exec 9>"$STATE_DIR/lock"
 flock -n 9 || exit 0
+
+# The disk check comes first: it does not depend on GitHub or on the token.
+# The timeout keeps a hung check from blocking the restarts below.
+timeout 60 /usr/local/sbin/github-runner-cleanup --check || log 'Disk check failed'
+
 test -s "$TOKEN_FILE" || { log "Missing token at $TOKEN_FILE"; exit 1; }
 
 response=$(curl -sS --max-time 20 -w '\n%{http_code}' \

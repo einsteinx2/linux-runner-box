@@ -29,6 +29,10 @@
 #   repo runners: Repository permissions   -> Administration: Read-only
 # Stored root-owned in /var/lib/github-runner-watchdog/token (mode 600).
 # Pass WATCHDOG_TOKEN=... to skip the prompt. Skipped if the file exists.
+#
+# Disk webhook: optional. Pass DISK_WEBHOOK_URL=... to save it root-owned in
+# /var/lib/github-runner-watchdog/disk-webhook (mode 600). The disk check
+# posts to it when free space gets low and when it is fine again.
 set -euo pipefail
 
 # ---- edit these -------------------------------------------------------------
@@ -39,6 +43,13 @@ RUNNER_PREFIX="cachyos-sff-"
 LABELS="self-hosted,Linux,X64,home-linux,cachyos-sff"
 CACHE_DIR="/var/cache/github-runners"      # shared cache, exported to jobs as RUNNER_SHARED_CACHE
 EXTRA_APT_PACKAGES=""                      # space-separated, e.g. "sqlite3 imagemagick"
+# Disk space (see "Disk space" in README.md). The ages are in runner-cleanup.sh.
+# auto = a share of the disk size, within limits: 15% (5-20 GB), 4% (2-5 GB),
+# and 10% of the Docker disk (2-20 GB). Or give a number of GB.
+DISK_LOW_FREE_GB=auto     # under this: warning, notification, emergency cleanup
+DISK_MIN_FREE_GB=auto     # under this: a job fails at its start, after one emergency cleanup
+BUILD_CACHE_KEEP_GB=auto  # size of the Docker build cache that the daemon and the cleanup keep
+TOOL_CACHE_DIR=""         # empty: each runner keeps its own _work/_tool (see README.md)
 # -----------------------------------------------------------------------------
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -53,6 +64,18 @@ RUNNER_COUNT="${1:-$RUNNER_COUNT}"
   echo 'RUNNER_URL and SCOPE do not match' >&2; exit 1
 }
 [[ "$CACHE_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'CACHE_DIR must be an absolute path without spaces' >&2; exit 1; }
+for v in DISK_LOW_FREE_GB DISK_MIN_FREE_GB BUILD_CACHE_KEEP_GB; do
+  [[ "${!v}" =~ ^(auto|[1-9][0-9]*)$ ]] || { echo "$v must be auto or a positive integer" >&2; exit 1; }
+done
+[[ -z "$TOOL_CACHE_DIR" || "$TOOL_CACHE_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || {
+  echo 'TOOL_CACHE_DIR must be empty or an absolute path without spaces' >&2; exit 1
+}
+# A plain shell variable: the commands that the script starts do not get it.
+disk_webhook_url=${DISK_WEBHOOK_URL:-}
+unset DISK_WEBHOOK_URL
+[[ -z "$disk_webhook_url" || "$disk_webhook_url" =~ ^https://[^[:space:]\"\\]+$ ]] || {
+  echo 'DISK_WEBHOOK_URL must be an https URL' >&2; exit 1
+}
 test "$(id -u)" -ne 0 || { echo 'Run as the user who will own the runners, not root' >&2; exit 1; }
 { grep -q '^ID=debian$' /etc/os-release && grep -q '^VERSION_ID="\?13"\?$' /etc/os-release; } || {
   echo 'Debian 13 required' >&2; exit 1
@@ -94,6 +117,99 @@ fi
 
 echo '== Shared cache =='
 sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" "$CACHE_DIR"
+if [ -n "$TOOL_CACHE_DIR" ]; then
+  sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" "$TOOL_CACHE_DIR"
+fi
+
+# Runner.Worker only exists while a runner executes a job. The pattern has no
+# $HOME prefix, because the process path differs from $HOME if $HOME holds a
+# symlink. After a self-update, bin is a symlink to bin.<version>.
+is_busy() {
+  pgrep -u "$(id -u)" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null
+}
+any_busy() {
+  pgrep -u "$(id -u)" -f '/actions-runner-[0-9]+/bin[^/]*/Runner\.Worker' >/dev/null
+}
+
+# auto_gb <value> <percent> <min> <max> <path>: runner-cleanup.sh has the same rule.
+auto_gb() {
+  local value=$1 percent=$2 min=$3 max=$4 path=$5 size
+  if [ "$value" != auto ]; then echo "$value"; return; fi
+  size=$(df -P -k "$path" | awk 'NR == 2 {print int($2 / 1048576)}')
+  value=$((size * percent / 100))
+  if [ "$value" -lt "$min" ]; then value=$min; fi
+  if [ "$value" -gt "$max" ]; then value=$max; fi
+  echo "$value"
+}
+
+echo '== Disk space =='
+cleanup_state=/var/lib/github-runner-cleanup
+sudo install -d -m 755 "$cleanup_state"
+docker_root=$(sudo docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+DISK_LOW_FREE_GB=$(auto_gb "$DISK_LOW_FREE_GB" 15 5 20 "$HOME")
+DISK_MIN_FREE_GB=$(auto_gb "$DISK_MIN_FREE_GB" 4 2 5 "$HOME")
+BUILD_CACHE_KEEP_GB=$(auto_gb "$BUILD_CACHE_KEEP_GB" 10 2 20 "$(sudo test -d "$docker_root" && echo "$docker_root" || echo /)")
+((DISK_MIN_FREE_GB < DISK_LOW_FREE_GB)) || { echo 'DISK_MIN_FREE_GB must be below DISK_LOW_FREE_GB' >&2; exit 1; }
+echo "DISK_LOW_FREE_GB=$DISK_LOW_FREE_GB DISK_MIN_FREE_GB=$DISK_MIN_FREE_GB BUILD_CACHE_KEEP_GB=$BUILD_CACHE_KEEP_GB"
+config=$(mktemp)
+printf 'RUNNER_HOME=%q\nRUNNER_USER=%q\nRUNNER_DIRS=%q\nDOCKER_ROOT=%q\nDISK_LOW_FREE_GB=%q\nDISK_MIN_FREE_GB=%q\nBUILD_CACHE_KEEP_GB=%q\nEMERGENCY_COOLDOWN_MIN=15\nTOOL_CACHE_DIR=%q\n' \
+  "$HOME" "$USER" "$HOME/actions-runner-*" "$docker_root" "$DISK_LOW_FREE_GB" "$DISK_MIN_FREE_GB" "$BUILD_CACHE_KEEP_GB" "$TOOL_CACHE_DIR" >"$config"
+sudo install -m 644 "$config" /etc/github-runner-disk.conf
+rm -f "$config"
+sudo install -m 755 "$HERE/runner-cleanup.sh" /usr/local/sbin/github-runner-cleanup
+sudo install -m 755 "$HERE/runner-job-started.sh" /usr/local/bin/github-runner-job-started
+sudo install -m 755 "$HERE/runner-job-completed.sh" /usr/local/bin/github-runner-job-completed
+# The hooks run as the runner user. They need these two root commands only.
+sudoers=$(mktemp)
+printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start github-runner-cleanup.service, /usr/local/sbin/github-runner-cleanup --fix-owner *\n' \
+  "$USER" >"$sudoers"
+sudo visudo -cqf "$sudoers"
+sudo install -m 440 "$sudoers" /etc/sudoers.d/github-runner-cleanup
+rm -f "$sudoers"
+for unit in github-runner-cleanup.service github-runner-cleanup.timer; do
+  sudo install -m 644 "$HERE/$unit" "/etc/systemd/system/$unit"
+done
+sudo systemctl daemon-reload
+sudo systemctl enable --now github-runner-cleanup.timer
+if [ -n "$disk_webhook_url" ]; then
+  sudo install -d -m 700 /var/lib/github-runner-watchdog
+  printf '%s' "$disk_webhook_url" | sudo tee /var/lib/github-runner-watchdog/disk-webhook >/dev/null
+  sudo chmod 600 /var/lib/github-runner-watchdog/disk-webhook
+  echo 'Saved the disk webhook'
+fi
+unset disk_webhook_url
+
+echo '== Docker build cache limit =='
+# BuildKit garbage collection keeps the build cache near BUILD_CACHE_KEEP_GB.
+# Merge the keys into daemon.json and keep the other keys.
+daemon_json=/etc/docker/daemon.json
+restart_pending=$cleanup_state/docker-restart-pending
+current='{}'
+if sudo test -s "$daemon_json"; then current=$(sudo cat "$daemon_json"); fi
+merged=$(jq --arg keep "${BUILD_CACHE_KEEP_GB}GB" \
+  '.builder.gc.enabled = true | .builder.gc.defaultKeepStorage = $keep' <<<"$current") || {
+  echo "$daemon_json is not valid JSON. Fix it, then rerun." >&2; exit 1
+}
+if [ "$(jq -S . <<<"$current")" != "$(jq -S . <<<"$merged")" ]; then
+  config=$(mktemp)
+  printf '%s\n' "$merged" >"$config"
+  sudo dockerd --validate --config-file "$config" >/dev/null
+  if sudo test -s "$daemon_json"; then sudo cp "$daemon_json" "$daemon_json.bak"; fi
+  sudo install -D -m 644 "$config" "$daemon_json"
+  rm -f "$config"
+  echo "Updated $daemon_json"
+  sudo touch "$restart_pending"
+fi
+if sudo test -e "$restart_pending"; then
+  # A Docker restart stops the containers of running jobs.
+  if any_busy; then
+    echo "WARNING: Docker needs a restart to use $daemon_json, but a runner runs a job." >&2
+    echo "Rerun the script when no job runs, or run: sudo systemctl restart docker" >&2
+  else
+    sudo systemctl restart docker
+    sudo rm -f "$restart_pending"
+  fi
+fi
 
 echo '== Runner release =='
 # Latest version from the unauthenticated releases redirect (no API token).
@@ -122,10 +238,8 @@ for dir in "$HOME"/actions-runner-*; do
   if ((10#$i > RUNNER_COUNT)); then extras+=("$i"); fi
 done
 
-# Runner.Worker only exists while a runner executes a job. The pattern has no
-# $HOME prefix, because the process path differs from $HOME if $HOME holds a symlink.
 stop_if_busy() {
-  if pgrep -u "$(id -u)" -f "/actions-runner-$1/bin/Runner\.Worker" >/dev/null; then
+  if is_busy "$1"; then
     echo "$RUNNER_PREFIX$1 is busy with a job. Wait for it to finish, then rerun." >&2
     exit 1
   fi
@@ -179,6 +293,15 @@ if [ "$need_token" = 1 ] && [ -z "${REG_TOKEN:-}" ]; then
   read -rsp "Registration token for $RUNNER_URL: " REG_TOKEN; echo
 fi
 
+# The lines of .env that this script owns. Other lines stay.
+managed_env_keys='RUNNER_SHARED_CACHE|ACTIONS_RUNNER_HOOK_JOB_STARTED|ACTIONS_RUNNER_HOOK_JOB_COMPLETED|RUNNER_TOOL_CACHE'
+managed_env=(
+  "RUNNER_SHARED_CACHE=$CACHE_DIR"
+  'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/github-runner-job-started'
+  'ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/github-runner-job-completed'
+)
+if [ -n "$TOOL_CACHE_DIR" ]; then managed_env+=("RUNNER_TOOL_CACHE=$TOOL_CACHE_DIR"); fi
+
 for ((i=1; i<=RUNNER_COUNT; i++)); do
   name="$RUNNER_PREFIX$i"
   dir="$HOME/actions-runner-$i"
@@ -192,20 +315,32 @@ for ((i=1; i<=RUNNER_COUNT; i++)); do
       --labels "$LABELS" --work _work --unattended --replace)
   fi
 
-  # The runner reads .env into every job's environment.
-  env_changed=0
+  # The runner reads .env at its start and passes it to every job.
   touch "$dir/.env"
-  if ! grep -qx "RUNNER_SHARED_CACHE=$CACHE_DIR" "$dir/.env"; then
-    sed -i '/^RUNNER_SHARED_CACHE=/d' "$dir/.env"
-    echo "RUNNER_SHARED_CACHE=$CACHE_DIR" >>"$dir/.env"
-    env_changed=1
-  fi
+  env_new=$(mktemp)
+  {
+    grep -Ev "^($managed_env_keys)=" "$dir/.env" || true
+    printf '%s\n' "${managed_env[@]}"
+  } >"$env_new"
+  env_changed=0
+  cmp -s "$env_new" "$dir/.env" || env_changed=1
 
   if [ ! -s "$dir/.service" ]; then
+    cat "$env_new" >"$dir/.env"
     (cd "$dir" && sudo ./svc.sh install "$USER" && sudo ./svc.sh start)
   elif [ "$env_changed" = 1 ] || [ "$docker_group_added" = 1 ]; then
+    # A restart stops a running job. Write .env only just before the restart,
+    # so that Ctrl-C here leaves a change that a rerun applies.
+    waited=0
+    while is_busy "$i"; do
+      [ "$waited" = 1 ] || echo "$name runs a job. Waiting for it to end before the restart (Ctrl-C is safe)."
+      waited=1
+      sleep 10
+    done
+    cat "$env_new" >"$dir/.env"
     sudo systemctl restart "$(cat "$dir/.service")"
   fi
+  rm -f "$env_new"
 done
 unset REG_TOKEN
 
@@ -253,3 +388,5 @@ echo
 echo 'Done. Check:'
 echo "  systemctl list-units 'actions.runner.*'"
 echo '  journalctl -t github-runner-watchdog -f'
+echo '  journalctl -t github-runner-cleanup'
+echo '  sudo github-runner-cleanup --dry-run'
