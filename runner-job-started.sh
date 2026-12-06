@@ -13,7 +13,7 @@
 #      message that names the cause.
 # When all is fine, it costs one find of four levels and one df.
 #
-# Installed by setup-runner-linux.sh as /usr/local/bin/github-runner-job-started.
+# Installed by setup-runner-linux.sh as /usr/local/bin/github-runner-job-started.sh.
 set -uo pipefail
 
 # The runner starts a hook with bash -e -o pipefail, and a hook that fails

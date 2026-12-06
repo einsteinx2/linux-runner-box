@@ -157,8 +157,9 @@ printf 'RUNNER_HOME=%q\nRUNNER_USER=%q\nRUNNER_DIRS=%q\nDOCKER_ROOT=%q\nDISK_LOW
 sudo install -m 644 "$config" /etc/github-runner-disk.conf
 rm -f "$config"
 sudo install -m 755 "$HERE/runner-cleanup.sh" /usr/local/sbin/github-runner-cleanup
-sudo install -m 755 "$HERE/runner-job-started.sh" /usr/local/bin/github-runner-job-started
-sudo install -m 755 "$HERE/runner-job-completed.sh" /usr/local/bin/github-runner-job-completed
+# The runner refuses a hook path that does not end in .sh, and fails the job.
+sudo install -m 755 "$HERE/runner-job-started.sh" /usr/local/bin/github-runner-job-started.sh
+sudo install -m 755 "$HERE/runner-job-completed.sh" /usr/local/bin/github-runner-job-completed.sh
 # The hooks run as the runner user. They need these two root commands only.
 sudoers=$(mktemp)
 printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start github-runner-cleanup.service, /usr/local/sbin/github-runner-cleanup --fix-owner *\n' \
@@ -297,8 +298,8 @@ fi
 managed_env_keys='RUNNER_SHARED_CACHE|ACTIONS_RUNNER_HOOK_JOB_STARTED|ACTIONS_RUNNER_HOOK_JOB_COMPLETED|RUNNER_TOOL_CACHE'
 managed_env=(
   "RUNNER_SHARED_CACHE=$CACHE_DIR"
-  'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/github-runner-job-started'
-  'ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/github-runner-job-completed'
+  'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/github-runner-job-started.sh'
+  'ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/github-runner-job-completed.sh'
 )
 if [ -n "$TOOL_CACHE_DIR" ]; then managed_env+=("RUNNER_TOOL_CACHE=$TOOL_CACHE_DIR"); fi
 
