@@ -63,7 +63,7 @@ case "$(uname -m)" in
   aarch64) ARCH=arm64; ARCH_LABEL=ARM64 ;;
   *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-if ! tr ',' '\n' <<<"$LABELS" | grep -qix "$ARCH_LABEL"; then
+if ! grep -qix "$ARCH_LABEL" < <(tr ',' '\n' <<<"$LABELS"); then
   echo "WARNING: LABELS does not contain $ARCH_LABEL, the architecture of this machine" >&2
 fi
 
@@ -81,7 +81,7 @@ sudo apt-get install -y --no-install-recommends \
   $EXTRA_APT_PACKAGES
 sudo systemctl enable --now docker
 docker_group_added=0
-if ! id -nG "$USER" | tr ' ' '\n' | grep -qx docker; then
+if ! grep -qx docker < <(id -nG "$USER" | tr ' ' '\n'); then
   # Container jobs need the socket. The runner services pick the group up when they start.
   sudo usermod -aG docker "$USER"
   docker_group_added=1
