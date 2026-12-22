@@ -26,6 +26,8 @@ The cleanup trims the Go build cache only in an emergency pass. Nothing trims `~
 
 ## Setup
 
+To set up a new machine over SSH from your own machine in one command, see [A new host in one command](#a-new-host-in-one-command). To do it on the machine itself:
+
 1. Install Debian 13 with a normal user that has sudo, and enable SSH. For a VM, enable autostart in the hypervisor.
 2. Clone this repo onto the machine and copy `hosts/example.conf` to `runner.conf` next to `setup-runner-linux.sh`. Set `RUNNER_URL`, `SCOPE`, `RUNNER_COUNT`, `RUNNER_PREFIX`, and `LABELS`. You can also set each other variable from the top of `setup-runner-linux.sh`, for example the disk settings of [Disk space](#disk-space). git ignores `runner.conf`.
 3. From another machine, create a fine-grained PAT with only **Self-hosted runners: Read-only** (org runners) or **Administration: Read-only** (repo runners).
@@ -36,6 +38,16 @@ The cleanup trims the Go build cache only in an emergency pass. Nothing trims `~
 A rerun of the script on a machine that it set up before is also the upgrade path. It installs the new parts and adds the hook lines to each runner's `.env`. It restarts a runner only when its `.env` changed and it runs no job; for a busy runner, it waits until the job ends.
 
 In an earlier version, you edited the settings at the top of `setup-runner-linux.sh`. Before you upgrade such a machine, copy each value that you changed to `runner.conf`.
+
+## A new host in one command
+
+`provision-host.sh` runs on your own machine (macOS or Linux). It copies this repository and one settings file to the new host and runs the setup there over SSH.
+
+1. Install Debian 13 with only the SSH server. Add an SSH user with your key and sudo.
+2. Copy `hosts/example.conf` to `hosts/<name>.conf` and edit it. git ignores it.
+3. Run `./provision-host.sh hosts/<name>.conf`. The setup asks for the registration token and the watchdog token.
+
+To run one step only, add its name: `check`, `copy`, or `runners`. The step `runners` copies the repository and the settings first. Each step is safe to run again. For the next host, copy the settings file and change the address, the names, and the count.
 
 ## Disk space
 
@@ -176,4 +188,4 @@ Run `./setup-runner-linux.sh <count>` on the machine, or edit `RUNNER_COUNT` in 
 - To remove runners, the script asks for a removal token (or pass `REMOVE_TOKEN=...`). This is not the registration token. Get it from the *Remove* dialog of a runner on GitHub. It is valid for one hour and removes all the extra runners.
 - The script refuses to remove a runner that is in the middle of a job. Wait for the job to finish, then run the script again.
 
-The argument is not saved. A later run without the argument uses `RUNNER_COUNT` from `runner.conf`, so edit that file to make the count permanent.
+The argument is not saved. A later run without the argument uses `RUNNER_COUNT` from `runner.conf`, so edit that file to make the count permanent. `provision-host.sh` replaces `runner.conf` on the host with your `hosts/<name>.conf`, so change the count there too.

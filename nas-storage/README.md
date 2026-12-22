@@ -19,7 +19,9 @@ One volume belongs to one host. Never export a volume to two hosts: XFS is not a
 1. Add the lines of `example.conf` to the settings file of the host, and change the values.
 2. Make the [storage network](#the-storage-network).
 3. Run `storage-target.sh` on [the NAS](#the-nas).
-4. On the runner host, run `./nas-storage/setup-storage-volume.sh`, then `./setup-runner-linux.sh`.
+4. On your own machine, run `./provision-host.sh hosts/<name>.conf`. If `STORAGE_NAME` is set, it connects the volume before it sets up the runners. Its step `storage` does only that part: use it to mount the volume when you [move a host that is set up already](../README.md#changing-these-settings-later).
+
+   To do it on the runner host itself, run `./nas-storage/setup-storage-volume.sh`, then `./setup-runner-linux.sh`.
 
 ## The storage network
 
@@ -73,11 +75,12 @@ sudo systemctl stop 'actions.runner.*' docker.socket docker.service
 sudo umount <DATA_DIR> && . /etc/runner-storage.conf && sudo mkfs.xfs -f -L runners -s size=4096 "$DEVICE"
 ```
 
-Then run `setup-storage-volume.sh` and `setup-runner-linux.sh` again, with a new registration token. The runners replace their old registrations on GitHub, and the setup starts the watchdog again.
+Then run `setup-storage-volume.sh` and `setup-runner-linux.sh` again (or `provision-host.sh`), with a new registration token. The runners replace their old registrations on GitHub, and the setup starts the watchdog again.
 
 ## Stop using the volume
 
-1. Move the runners to another disk: see [Changing these settings later](../README.md#changing-these-settings-later).
-2. Unmount the volume and delete its line in `/etc/fstab`.
-3. Run `sudo systemctl disable --now runner-storage-connect` and delete `/etc/runner-storage.conf`.
-4. On the NAS, run `sudo ./storage-target.sh <name>.conf --remove`. The volume and its data stay.
+1. Delete the `STORAGE_` lines from the settings file of the host. `provision-host.sh` connects the volume as long as `STORAGE_NAME` is set. Keep the copy of the file on the NAS for the last step.
+2. Move the runners to another disk: see [Changing these settings later](../README.md#changing-these-settings-later). Delete `DATA_DIR` for the system disk, or set it to the new disk.
+3. Unmount the volume and delete its line in `/etc/fstab`.
+4. Run `sudo systemctl disable --now runner-storage-connect` and delete `/etc/runner-storage.conf`.
+5. On the NAS, run `sudo ./storage-target.sh <name>.conf --remove`. The volume and its data stay.
