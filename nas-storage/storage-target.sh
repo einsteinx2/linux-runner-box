@@ -46,11 +46,13 @@ for v in STORAGE_NAME STORAGE_ZVOL STORAGE_SIZE STORAGE_TARGET_ADDR STORAGE_CLIE
   [ -n "${!v:-}" ] || die "$v is not set in $CONF"
 done
 STORAGE_VOLBLOCKSIZE=${STORAGE_VOLBLOCKSIZE:-16K}
+STORAGE_USE_SPECIAL=${STORAGE_USE_SPECIAL:-no}
 ipv4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 [[ "$STORAGE_NAME" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || die 'STORAGE_NAME: use lowercase letters, digits, and "-"'
 [[ "$STORAGE_ZVOL" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]*(/[a-zA-Z0-9][a-zA-Z0-9_.:-]*)+$ ]] || die 'STORAGE_ZVOL must be <pool>/<name>'
 [[ "$STORAGE_SIZE" =~ ^[1-9][0-9]*[GT]$ ]] || die 'STORAGE_SIZE must be a number and G or T, for example 300G'
 [[ "$STORAGE_VOLBLOCKSIZE" =~ ^(4|8|16|32|64|128)K$ ]] || die 'STORAGE_VOLBLOCKSIZE must be 4K to 128K'
+[[ "$STORAGE_USE_SPECIAL" =~ ^(yes|no)$ ]] || die 'STORAGE_USE_SPECIAL must be yes or no'
 [[ "$STORAGE_TARGET_ADDR" =~ $ipv4 ]] || die 'STORAGE_TARGET_ADDR must be an IPv4 address'
 [[ "$STORAGE_CLIENT_ADDR" =~ $ipv4 ]] || die 'STORAGE_CLIENT_ADDR must be an IPv4 address'
 [[ "$STORAGE_TARGET_IFACE" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || die 'STORAGE_TARGET_IFACE is not a network card name'
@@ -212,13 +214,26 @@ problem() { if [ "$MODE" = --apply ]; then die "$*"; else echo "PROBLEM: $*"; fi
 to_bytes() { numfmt --from=iec "$1"; }
 
 plan() {
-  local cmd size type saved="/etc/runner-storage/$STORAGE_NAME.conf"
+  local cmd size type block pool devices options saved="/etc/runner-storage/$STORAGE_NAME.conf"
   [ "$MODE" = --apply ] || echo 'DRY RUN: nothing changes. Run it again with --apply.'
   for cmd in zfs nft modprobe ip; do
     command -v "$cmd" >/dev/null || problem "$cmd is not installed"
   done
   modinfo nvmet-tcp >/dev/null 2>&1 || problem "the kernel $(uname -r) has no module nvmet-tcp"
   has_address || problem "$STORAGE_TARGET_IFACE does not have the address $STORAGE_TARGET_ADDR (see \"The storage network\" in nas-storage/README.md)"
+
+  if [ "$STORAGE_USE_SPECIAL" = yes ]; then
+    pool=${STORAGE_ZVOL%%/*}
+    # feature@allocation_classes is also active for a pool that has only dedup devices.
+    if ! devices=$(zpool status "$pool" 2>&1); then
+      problem "cannot read the devices of the pool $pool: $devices"
+    elif ! grep -qE $'^\tspecial[[:space:]]*$' <<<"$devices"; then
+      problem "STORAGE_USE_SPECIAL=yes, but the pool $pool has no special devices"
+    fi
+    # A kernel with built-in ZFS uses /sys/fs. grep -q succeeds on a match, also if the other file is missing.
+    grep -qw volume /sys/{module,fs}/zfs/properties.dataset/special_small_blocks/datasets 2>/dev/null \
+      || problem 'STORAGE_USE_SPECIAL=yes needs OpenZFS 2.4: the loaded ZFS module does not support special_small_blocks for volumes'
+  fi
 
   # The runner host sees the same disk name after a change of the volume, so a
   # mounted filesystem would go on with the data of another volume.
@@ -228,6 +243,13 @@ plan() {
   if type=$(zfs get -H -o value type "$STORAGE_ZVOL" 2>/dev/null); then
     [ "$type" = volume ] || die "$STORAGE_ZVOL exists and is a $type, not a volume"
     check_owner
+    # First, because a zfs command before 2.4 refuses it. Then nothing has changed yet.
+    block=$(zfs get -Hp -o value volblocksize "$STORAGE_ZVOL")
+    # Only a local value counts: an inherited one changes with the parent dataset.
+    if [ "$STORAGE_USE_SPECIAL" = yes ] && [ "$(zfs get -Hp -s local -o value special_small_blocks "$STORAGE_ZVOL")" != "$block" ]; then
+      run zfs set special_small_blocks="$block" "$STORAGE_ZVOL"
+      echo '  Only new writes go to the special devices. The data that is there now does not move.'
+    fi
     size=$(zfs get -Hp -o value volsize "$STORAGE_ZVOL")
     if [ "$size" -lt "$(to_bytes "$STORAGE_SIZE")" ]; then
       run zfs set volsize="$STORAGE_SIZE" "$STORAGE_ZVOL"
@@ -240,13 +262,15 @@ plan() {
     fi
   else
     zfs list "${STORAGE_ZVOL%/*}" >/dev/null 2>&1 || problem "the dataset ${STORAGE_ZVOL%/*} does not exist"
-    run zfs create -s -V "$STORAGE_SIZE" -b "$STORAGE_VOLBLOCKSIZE" \
-      -o compression=lz4 -o sync=disabled -o com.sun:auto-snapshot=false -o "$OWNER_PROPERTY=$STORAGE_NAME" "$STORAGE_ZVOL"
+    options=(-o compression=lz4 -o sync=disabled -o com.sun:auto-snapshot=false -o "$OWNER_PROPERTY=$STORAGE_NAME")
+    # Each block of the volume is "small" with this limit, so all of them go to the special devices.
+    if [ "$STORAGE_USE_SPECIAL" = yes ]; then options+=(-o "special_small_blocks=$STORAGE_VOLBLOCKSIZE"); fi
+    run zfs create -s -V "$STORAGE_SIZE" -b "$STORAGE_VOLBLOCKSIZE" "${options[@]}" "$STORAGE_ZVOL"
   fi
 
   {
     echo '# Written by storage-target.sh.'
-    for cmd in STORAGE_NAME STORAGE_ZVOL STORAGE_SIZE STORAGE_VOLBLOCKSIZE STORAGE_TARGET_ADDR STORAGE_CLIENT_ADDR STORAGE_TARGET_IFACE; do
+    for cmd in STORAGE_NAME STORAGE_ZVOL STORAGE_SIZE STORAGE_VOLBLOCKSIZE STORAGE_USE_SPECIAL STORAGE_TARGET_ADDR STORAGE_CLIENT_ADDR STORAGE_TARGET_IFACE; do
       printf '%s=%q\n' "$cmd" "${!cmd}"
     done
   } | write_file "$saved" 644
@@ -263,7 +287,7 @@ plan() {
 status() {
   systemctl --no-pager --lines=5 status "$UNIT" || true
   echo
-  zfs get -o property,value volsize,used,volblocksize,compressratio,sync "$STORAGE_ZVOL" || true
+  zfs get -o property,value volsize,used,volblocksize,special_small_blocks,compressratio,sync "$STORAGE_ZVOL" || true
   echo
   nft list table inet "$TABLE" || true
   echo
