@@ -1,0 +1,14 @@
+[Unit]
+Description=Connect the runner storage volume over NVMe/TCP
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/runner-storage-connect connect
+ExecStop=/usr/local/sbin/runner-storage-connect disconnect
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

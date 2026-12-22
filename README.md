@@ -156,6 +156,8 @@ By default, everything is on the system disk. `DATA_DIR=<folder>` puts all runne
 
 Docker and the runners start only while the disk is mounted.
 
+The disk can also be a ZFS volume on a NAS: see [nas-storage](nas-storage/README.md).
+
 ### Changing these settings later
 
 The setup does not move runner data, so it refuses to change `DATA_DIR` or `RUNNER_USER` on a host that it set up before. To change them:
