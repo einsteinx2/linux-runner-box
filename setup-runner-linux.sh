@@ -3,9 +3,12 @@
 # One-time setup for a Debian 13 machine (bare metal, VM, or VPS) as a
 # dedicated GitHub Actions runner box.
 #
-# Run as the user that will own the runners; it sudos for packages, systemd
-# units, and the watchdog. Safe to re-run: configured runners and the stored
+# Run as a normal user with sudo. The runners belong to that user, or to
+# RUNNER_USER if it is set. Safe to re-run: configured runners and the stored
 # watchdog token are kept.
+#
+# Settings: runner.conf next to this script (copy hosts/example.conf). It
+# overrides the values below. git ignores it, so git pull never touches it.
 #
 # Usage: ./setup-runner-linux.sh [runner-count]
 # A rerun reconciles the host to the runner count: it adds the missing runners
@@ -35,7 +38,7 @@
 # posts to it when free space gets low and when it is fine again.
 set -euo pipefail
 
-# ---- edit these -------------------------------------------------------------
+# ---- defaults; set your own values in runner.conf ----------------------------
 RUNNER_URL="https://github.com/YOUR_ORG"   # org URL, or https://github.com/OWNER/REPO
 SCOPE="orgs/YOUR_ORG"                      # API path matching RUNNER_URL: orgs/ORG or repos/OWNER/REPO
 RUNNER_COUNT=8
@@ -50,9 +53,15 @@ DISK_LOW_FREE_GB=auto     # under this: warning, notification, emergency cleanup
 DISK_MIN_FREE_GB=auto     # under this: a job fails at its start, after one emergency cleanup
 BUILD_CACHE_KEEP_GB=auto  # size of the Docker build cache that the daemon and the cleanup keep
 TOOL_CACHE_DIR=""         # empty: each runner keeps its own _work/_tool (see README.md)
+RUNNER_USER=""            # empty: the user that runs this script. Another name: created if absent
+DATA_DIR=""               # a mounted volume for all runner data (see "A data disk" in README.md)
 # -----------------------------------------------------------------------------
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ -e "$HERE/runner.conf" ]; then
+  # shellcheck source=/dev/null
+  source "$HERE/runner.conf"
+fi
 
 RUNNER_COUNT="${1:-$RUNNER_COUNT}"
 [[ "$RUNNER_COUNT" =~ ^[1-9][0-9]*$ ]] || {
@@ -63,6 +72,7 @@ RUNNER_COUNT="${1:-$RUNNER_COUNT}"
 [[ "$RUNNER_URL" == "https://github.com/${SCOPE#repos/}" || "$RUNNER_URL" == "https://github.com/${SCOPE#orgs/}" ]] || {
   echo 'RUNNER_URL and SCOPE do not match' >&2; exit 1
 }
+[[ "$SCOPE" != orgs/YOUR_ORG && "$SCOPE" != repos/YOUR_ORG/* ]] || { echo 'Set RUNNER_URL and SCOPE in runner.conf (copy hosts/example.conf)' >&2; exit 1; }
 [[ "$CACHE_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'CACHE_DIR must be an absolute path without spaces' >&2; exit 1; }
 for v in DISK_LOW_FREE_GB DISK_MIN_FREE_GB BUILD_CACHE_KEEP_GB; do
   [[ "${!v}" =~ ^(auto|[1-9][0-9]*)$ ]] || { echo "$v must be auto or a positive integer" >&2; exit 1; }
@@ -70,13 +80,51 @@ done
 [[ -z "$TOOL_CACHE_DIR" || "$TOOL_CACHE_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]] || {
   echo 'TOOL_CACHE_DIR must be empty or an absolute path without spaces' >&2; exit 1
 }
+RUNNER_USER="${RUNNER_USER:-$USER}"
+[[ "$RUNNER_USER" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$RUNNER_USER" != root ]] || { echo 'RUNNER_USER is not a valid user name' >&2; exit 1; }
+[[ -z "$DATA_DIR" || "$DATA_DIR" =~ ^(/[a-zA-Z0-9_-]+)+$ ]] || {
+  echo 'DATA_DIR must be empty or an absolute path of letters, digits, "_", and "-"' >&2; exit 1
+}
+if [ -n "$DATA_DIR" ]; then
+  [ "$RUNNER_USER" != "$USER" ] || { echo 'With DATA_DIR, set RUNNER_USER to another user: your own home must not depend on the volume' >&2; exit 1; }
+  mountpoint -q "$DATA_DIR" || { echo "$DATA_DIR is not mounted. Mount the data disk first." >&2; exit 1; }
+fi
 # A plain shell variable: the commands that the script starts do not get it.
 disk_webhook_url=${DISK_WEBHOOK_URL:-}
 unset DISK_WEBHOOK_URL
 [[ -z "$disk_webhook_url" || "$disk_webhook_url" =~ ^https://[^[:space:]\"\\]+$ ]] || {
   echo 'DISK_WEBHOOK_URL must be an https URL' >&2; exit 1
 }
-test "$(id -u)" -ne 0 || { echo 'Run as the user who will own the runners, not root' >&2; exit 1; }
+test "$(id -u)" -ne 0 || { echo 'Run as a normal user with sudo, not as root' >&2; exit 1; }
+
+# The checks of an earlier setup come before the first change.
+RUNNER_HOME=$(getent passwd "$RUNNER_USER" | cut -d: -f6) || true
+RUNNER_HOME=${RUNNER_HOME:-${DATA_DIR:-/home}/$RUNNER_USER}
+if [ -n "$DATA_DIR" ]; then
+  [[ "$RUNNER_HOME" == "$DATA_DIR"/* ]] || {
+    echo "The home of $RUNNER_USER is $RUNNER_HOME, not under $DATA_DIR. Use a new RUNNER_USER, or move the home." >&2; exit 1
+  }
+  [ "$RUNNER_HOME" != "$DATA_DIR/cache" ] || { echo "$RUNNER_HOME is the shared cache. Choose another RUNNER_USER." >&2; exit 1; }
+  # The cleanup deletes old files in tmp.
+  for path in "$RUNNER_HOME" "$CACHE_DIR" ${TOOL_CACHE_DIR:+"$TOOL_CACHE_DIR"}; do
+    [[ "$(realpath -m "$path")/" != "$(realpath -m "$DATA_DIR")"/@(docker|tmp)/* ]] || {
+      echo "$path is in a folder for other data ($DATA_DIR/docker or $DATA_DIR/tmp). Choose another RUNNER_USER, CACHE_DIR, or TOOL_CACHE_DIR." >&2; exit 1
+    }
+  done
+fi
+if [ -r /etc/github-runner-disk.conf ]; then
+  # shellcheck source=/dev/null
+  old=$(JOB_TMP_DIR=''; source /etc/github-runner-disk.conf; echo "RUNNER_USER=$RUNNER_USER DATA_DIR=${JOB_TMP_DIR%/tmp}")
+  [ "$old" = "RUNNER_USER=$RUNNER_USER DATA_DIR=$DATA_DIR" ] || {
+    echo "This host is set up with $old. This script does not move the runner data (see \"Changing these settings later\" in README.md)." >&2; exit 1
+  }
+fi
+for unit in /etc/systemd/system/actions.runner.*."$RUNNER_PREFIX"[0-9]*.service; do
+  [ -e "$unit" ] || continue
+  grep -qx "User=$RUNNER_USER" "$unit" || {
+    echo "${unit##*/} belongs to another user than $RUNNER_USER. Remove that runner first: in its folder, run \"sudo ./svc.sh uninstall\" and \"./config.sh remove\"." >&2; exit 1
+  }
+done
 { grep -q '^ID=debian$' /etc/os-release && grep -q '^VERSION_ID="\?13"\?$' /etc/os-release; } || {
   echo 'Debian 13 required' >&2; exit 1
 }
@@ -103,32 +151,93 @@ sudo apt-get install -y --no-install-recommends \
   libicu76 libkrb5-3 libssl3t64 zlib1g docker.io docker-cli docker-buildx \
   $EXTRA_APT_PACKAGES
 sudo systemctl enable --now docker
+
+echo '== Runner user =='
+if ! id -u "$RUNNER_USER" >/dev/null 2>&1; then
+  sudo useradd --create-home --home-dir "$RUNNER_HOME" --key HOME_MODE=0755 --shell /bin/bash "$RUNNER_USER"
+  echo "created $RUNNER_USER with the home $RUNNER_HOME"
+fi
+RUNNER_UID=$(id -u "$RUNNER_USER")
+RUNNER_GID=$(id -g "$RUNNER_USER")
+# The home is gone after a new format of the volume.
+sudo test -d "$RUNNER_HOME" || sudo install -d -m 755 -o "$RUNNER_UID" -g "$RUNNER_GID" "$RUNNER_HOME"
+[ -r "$RUNNER_HOME" ] && [ -x "$RUNNER_HOME" ] || {
+  echo "This script reads the runner folders as $USER, but $USER cannot read $RUNNER_HOME. Use a new RUNNER_USER, or run: sudo chmod 755 $RUNNER_HOME" >&2; exit 1
+}
+as_runner() { if [ "$RUNNER_USER" = "$USER" ]; then "$@"; else sudo -u "$RUNNER_USER" -H -- "$@"; fi; }
+
 docker_group_added=0
-if ! grep -qx docker < <(id -nG "$USER" | tr ' ' '\n'); then
+if ! grep -qx docker < <(id -nG "$RUNNER_USER" | tr ' ' '\n'); then
   # Container jobs need the socket. The runner services pick the group up when they start.
-  sudo usermod -aG docker "$USER"
+  sudo usermod -aG docker "$RUNNER_USER"
   docker_group_added=1
 fi
-if ! command -v uv >/dev/null; then
+if ! as_runner bash -c 'command -v uv' >/dev/null; then
   # Debian 13 does not package uv.
   curl -LsSf https://astral.sh/uv/install.sh \
     | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
 fi
 
+# need_mount <unit>: the unit starts only while the volume is mounted.
+# RequiresMountsFor waits for the mount, but it does nothing if no mount unit
+# exists for the path, for example for a disk that was mounted by hand.
+need_mount() {
+  local dropin="/etc/systemd/system/$1.d/data-volume.conf"
+  if [ -n "$DATA_DIR" ]; then
+    sudo install -d -m 755 "${dropin%/*}"
+    printf '[Unit]\nRequiresMountsFor=%s\nAssertPathIsMountPoint=%s\n' "$DATA_DIR" "$DATA_DIR" | sudo tee "$dropin" >/dev/null
+  else
+    sudo rm -f "$dropin"
+  fi
+  sudo systemctl daemon-reload
+}
+
+# cache_dir <folder>: creates the folder for the runner user. After a change of
+# RUNNER_USER, the folder and its files still belong to the old user.
+cache_dir() {
+  local owner
+  if [ -d "$1" ]; then
+    owner=$(stat -c %u "$1/")
+    if [ "$owner" != 0 ] && [ "$owner" != "$RUNNER_UID" ]; then
+      echo "giving $1 to $RUNNER_USER"
+      sudo chown -R "$RUNNER_UID:$RUNNER_GID" "$1/"
+    fi
+  fi
+  sudo install -d -m 755 -o "$RUNNER_UID" -g "$RUNNER_GID" "$1"
+}
+
 echo '== Shared cache =='
-sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" "$CACHE_DIR"
+JOB_TMP_DIR=
+if [ -n "$DATA_DIR" ]; then
+  # Workflows can mount a fixed path under CACHE_DIR into a container, so
+  # CACHE_DIR keeps its path and links to the volume.
+  cache_dir "$DATA_DIR/cache"
+  if ! [ "$CACHE_DIR" -ef "$DATA_DIR/cache" ]; then
+    [ ! -L "$CACHE_DIR" ] || { echo "$CACHE_DIR links to another place than $DATA_DIR/cache" >&2; exit 1; }
+    if [ -d "$CACHE_DIR" ]; then
+      sudo rmdir "$CACHE_DIR" || { echo "$CACHE_DIR is not empty. Delete it, or run: sudo mv -T $CACHE_DIR $DATA_DIR/cache. Then rerun." >&2; exit 1; }
+    fi
+    sudo mkdir -p "$(dirname "$CACHE_DIR")"
+    sudo ln -sT "$DATA_DIR/cache" "$CACHE_DIR"
+  fi
+  # Debian 13 keeps /tmp in memory. The jobs get a TMPDIR on the volume.
+  JOB_TMP_DIR=$DATA_DIR/tmp
+  sudo install -d -m 1777 "$JOB_TMP_DIR"
+else
+  cache_dir "$CACHE_DIR"
+fi
 if [ -n "$TOOL_CACHE_DIR" ]; then
-  sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" "$TOOL_CACHE_DIR"
+  cache_dir "$TOOL_CACHE_DIR"
 fi
 
 # Runner.Worker only exists while a runner executes a job. The pattern has no
 # $HOME prefix, because the process path differs from $HOME if $HOME holds a
 # symlink. After a self-update, bin is a symlink to bin.<version>.
 is_busy() {
-  pgrep -u "$(id -u)" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null
+  pgrep -u "$RUNNER_UID" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null
 }
 any_busy() {
-  pgrep -u "$(id -u)" -f '/actions-runner-[0-9]+/bin[^/]*/Runner\.Worker' >/dev/null
+  pgrep -u "$RUNNER_UID" -f '/actions-runner-[0-9]+/bin[^/]*/Runner\.Worker' >/dev/null
 }
 
 # auto_gb <value> <percent> <min> <max> <path>: runner-cleanup.sh has the same rule.
@@ -145,15 +254,20 @@ auto_gb() {
 echo '== Disk space =='
 cleanup_state=/var/lib/github-runner-cleanup
 sudo install -d -m 755 "$cleanup_state"
-docker_root=$(sudo docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
-DISK_LOW_FREE_GB=$(auto_gb "$DISK_LOW_FREE_GB" 15 5 20 "$HOME")
-DISK_MIN_FREE_GB=$(auto_gb "$DISK_MIN_FREE_GB" 4 2 5 "$HOME")
+if [ -n "$DATA_DIR" ]; then
+  docker_root=$DATA_DIR/docker
+  sudo install -d -m 710 "$docker_root"
+else
+  docker_root=$(sudo docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+fi
+DISK_LOW_FREE_GB=$(auto_gb "$DISK_LOW_FREE_GB" 15 5 20 "$RUNNER_HOME")
+DISK_MIN_FREE_GB=$(auto_gb "$DISK_MIN_FREE_GB" 4 2 5 "$RUNNER_HOME")
 BUILD_CACHE_KEEP_GB=$(auto_gb "$BUILD_CACHE_KEEP_GB" 10 2 20 "$(sudo test -d "$docker_root" && echo "$docker_root" || echo /)")
 ((DISK_MIN_FREE_GB < DISK_LOW_FREE_GB)) || { echo 'DISK_MIN_FREE_GB must be below DISK_LOW_FREE_GB' >&2; exit 1; }
 echo "DISK_LOW_FREE_GB=$DISK_LOW_FREE_GB DISK_MIN_FREE_GB=$DISK_MIN_FREE_GB BUILD_CACHE_KEEP_GB=$BUILD_CACHE_KEEP_GB"
 config=$(mktemp)
-printf 'RUNNER_HOME=%q\nRUNNER_USER=%q\nRUNNER_DIRS=%q\nDOCKER_ROOT=%q\nDISK_LOW_FREE_GB=%q\nDISK_MIN_FREE_GB=%q\nBUILD_CACHE_KEEP_GB=%q\nEMERGENCY_COOLDOWN_MIN=15\nTOOL_CACHE_DIR=%q\n' \
-  "$HOME" "$USER" "$HOME/actions-runner-*" "$docker_root" "$DISK_LOW_FREE_GB" "$DISK_MIN_FREE_GB" "$BUILD_CACHE_KEEP_GB" "$TOOL_CACHE_DIR" >"$config"
+printf 'RUNNER_HOME=%q\nRUNNER_USER=%q\nRUNNER_DIRS=%q\nDOCKER_ROOT=%q\nDISK_LOW_FREE_GB=%q\nDISK_MIN_FREE_GB=%q\nBUILD_CACHE_KEEP_GB=%q\nEMERGENCY_COOLDOWN_MIN=15\nTOOL_CACHE_DIR=%q\nJOB_TMP_DIR=%q\n' \
+  "$RUNNER_HOME" "$RUNNER_USER" "$RUNNER_HOME/actions-runner-*" "$docker_root" "$DISK_LOW_FREE_GB" "$DISK_MIN_FREE_GB" "$BUILD_CACHE_KEEP_GB" "$TOOL_CACHE_DIR" "$JOB_TMP_DIR" >"$config"
 sudo install -m 644 "$config" /etc/github-runner-disk.conf
 rm -f "$config"
 sudo install -m 755 "$HERE/runner-cleanup.sh" /usr/local/sbin/github-runner-cleanup
@@ -163,7 +277,7 @@ sudo install -m 755 "$HERE/runner-job-completed.sh" /usr/local/bin/github-runner
 # The hooks run as the runner user. They need these two root commands only.
 sudoers=$(mktemp)
 printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start github-runner-cleanup.service, /usr/local/sbin/github-runner-cleanup --fix-owner *\n' \
-  "$USER" >"$sudoers"
+  "$RUNNER_USER" >"$sudoers"
 sudo visudo -cqf "$sudoers"
 sudo install -m 440 "$sudoers" /etc/sudoers.d/github-runner-cleanup
 rm -f "$sudoers"
@@ -180,15 +294,18 @@ if [ -n "$disk_webhook_url" ]; then
 fi
 unset disk_webhook_url
 
-echo '== Docker build cache limit =='
+echo '== Docker settings =='
 # BuildKit garbage collection keeps the build cache near BUILD_CACHE_KEEP_GB.
+# With DATA_DIR, Docker also keeps its data on the volume.
 # Merge the keys into daemon.json and keep the other keys.
+need_mount docker.service
 daemon_json=/etc/docker/daemon.json
 restart_pending=$cleanup_state/docker-restart-pending
 current='{}'
 if sudo test -s "$daemon_json"; then current=$(sudo cat "$daemon_json"); fi
-merged=$(jq --arg keep "${BUILD_CACHE_KEEP_GB}GB" \
-  '.builder.gc.enabled = true | .builder.gc.defaultKeepStorage = $keep' <<<"$current") || {
+merged=$(jq --arg keep "${BUILD_CACHE_KEEP_GB}GB" --arg root "${DATA_DIR:+$docker_root}" \
+  '.builder.gc.enabled = true | .builder.gc.defaultKeepStorage = $keep
+   | if $root != "" then ."data-root" = $root else . end' <<<"$current") || {
   echo "$daemon_json is not valid JSON. Fix it, then rerun." >&2; exit 1
 }
 if [ "$(jq -S . <<<"$current")" != "$(jq -S . <<<"$merged")" ]; then
@@ -228,16 +345,28 @@ if [ ! -f "$TARBALL" ]; then
   echo "${digest#sha256:}  $TARBALL.part" | sha256sum -c -
   mv "$TARBALL.part" "$TARBALL"
 fi
+find "$HOME/.cache" -maxdepth 1 -type f -regex ".*/actions-runner-linux-$ARCH-[0-9.]+\.tar\.gz\(\.part\)?" ! -name "$asset" -delete
 
 echo '== Runners =='
 # Remove the runners with a number above RUNNER_COUNT.
 extras=()
-for dir in "$HOME"/actions-runner-*; do
+for dir in "$RUNNER_HOME"/actions-runner-*; do
   [ -d "$dir" ] || continue
   i=${dir##*/actions-runner-}
   [[ "$i" =~ ^[0-9]+$ ]] || continue
   if ((10#$i > RUNNER_COUNT)); then extras+=("$i"); fi
 done
+
+# run_config <token> <config.sh arguments...>: runs config.sh in the current
+# folder as the runner user. The token goes through stdin and the environment,
+# so it shows neither in the process list nor in the log of sudo.
+run_config() {
+  local token=$1
+  shift
+  # shellcheck disable=SC2016  # The inner bash expands these.
+  as_runner bash -c 'IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN && export ACTIONS_RUNNER_INPUT_TOKEN && exec ./config.sh "$@" </dev/null' \
+    config.sh "$@" <<<"$token"
+}
 
 stop_if_busy() {
   if is_busy "$1"; then
@@ -254,7 +383,7 @@ fi
 need_remove_token=0
 for i in "${extras[@]}"; do
   stop_if_busy "$i"
-  if [ -f "$HOME/actions-runner-$i/.runner" ]; then need_remove_token=1; fi
+  if [ -f "$RUNNER_HOME/actions-runner-$i/.runner" ]; then need_remove_token=1; fi
 done
 if [ "$need_remove_token" = 1 ]; then
   if [ -z "${REMOVE_TOKEN:-}" ]; then
@@ -265,18 +394,21 @@ fi
 
 for i in "${extras[@]}"; do
   name="$RUNNER_PREFIX$i"
-  dir="$HOME/actions-runner-$i"
+  dir="$RUNNER_HOME/actions-runner-$i"
   # Check again. The runner can accept a job while the script waits for the token.
   stop_if_busy "$i"
   (
     cd "$dir"
     # config.sh remove refuses while the service is installed.
     if [ -s .service ]; then
+      unit=$(cat .service)
       sudo ./svc.sh stop || true
       sudo ./svc.sh uninstall
+      sudo rm -f "/etc/systemd/system/$unit.d/data-volume.conf"
+      if [ -d "/etc/systemd/system/$unit.d" ]; then sudo rmdir --ignore-fail-on-non-empty "/etc/systemd/system/$unit.d"; fi
     fi
     if [ -f .runner ]; then
-      ./config.sh remove --token "$REMOVE_TOKEN"
+      run_config "$REMOVE_TOKEN" remove
     fi
   )
   # Container jobs can leave root-owned files in _work.
@@ -288,7 +420,7 @@ unset REMOVE_TOKEN
 
 need_token=0
 for ((i=1; i<=RUNNER_COUNT; i++)); do
-  [ -f "$HOME/actions-runner-$i/.runner" ] || need_token=1
+  [ -f "$RUNNER_HOME/actions-runner-$i/.runner" ] || need_token=1
 done
 if [ "$need_token" = 1 ] && [ -z "${REG_TOKEN:-}" ]; then
   read -rsp "Registration token for $RUNNER_URL: " REG_TOKEN; echo
@@ -302,34 +434,53 @@ managed_env=(
   'ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/github-runner-job-completed.sh'
 )
 if [ -n "$TOOL_CACHE_DIR" ]; then managed_env+=("RUNNER_TOOL_CACHE=$TOOL_CACHE_DIR"); fi
+if [ -n "$JOB_TMP_DIR" ]; then
+  managed_env_keys+='|TMPDIR'
+  managed_env+=("TMPDIR=$JOB_TMP_DIR")
+fi
 
 for ((i=1; i<=RUNNER_COUNT; i++)); do
   name="$RUNNER_PREFIX$i"
-  dir="$HOME/actions-runner-$i"
+  dir="$RUNNER_HOME/actions-runner-$i"
   if [ -f "$dir/.runner" ]; then
     echo "$name already configured in $dir; skipping registration"
   else
     test -n "${REG_TOKEN:-}" || { echo 'Registration token is empty' >&2; exit 1; }
-    mkdir -p "$dir"
-    tar xzf "$TARBALL" -C "$dir"
-    (cd "$dir" && ./config.sh --url "$RUNNER_URL" --token "$REG_TOKEN" --name "$name" \
+    as_runner mkdir -p "$dir"
+    as_runner tar xz -C "$dir" <"$TARBALL"
+    (cd "$dir" && run_config "$REG_TOKEN" --url "$RUNNER_URL" --name "$name" \
       --labels "$LABELS" --work _work --unattended --replace)
   fi
 
   # The runner reads .env at its start and passes it to every job.
-  touch "$dir/.env"
+  as_runner touch "$dir/.env"
+  env_old=$(mktemp)
   env_new=$(mktemp)
+  as_runner cat "$dir/.env" >"$env_old"
   {
-    grep -Ev "^($managed_env_keys)=" "$dir/.env" || true
+    grep -Ev "^($managed_env_keys)=" "$env_old" || [ $? -eq 1 ]   # 1: no other lines
     printf '%s\n' "${managed_env[@]}"
   } >"$env_new"
   env_changed=0
-  cmp -s "$env_new" "$dir/.env" || env_changed=1
+  cmp -s "$env_new" "$env_old" || env_changed=1
 
   if [ ! -s "$dir/.service" ]; then
-    cat "$env_new" >"$dir/.env"
-    (cd "$dir" && sudo ./svc.sh install "$USER" && sudo ./svc.sh start)
-  elif [ "$env_changed" = 1 ] || [ "$docker_group_added" = 1 ]; then
+    as_runner tee "$dir/.env" <"$env_new" >/dev/null
+    # After a new format of the volume, the service of the lost runner is still
+    # there, and svc.sh refuses to install over it.
+    for unit in /etc/systemd/system/actions.runner.*.service; do
+      grep -qsxF "WorkingDirectory=$dir" "$unit" || continue
+      sudo systemctl disable --now "${unit##*/}"
+      sudo rm -f "$unit"
+    done
+    (cd "$dir" && sudo ./svc.sh install "$RUNNER_USER")
+    need_mount "$(cat "$dir/.service")"
+    (cd "$dir" && sudo ./svc.sh start)
+    rm -f "$env_old" "$env_new"
+    continue
+  fi
+  need_mount "$(cat "$dir/.service")"
+  if [ "$env_changed" = 1 ] || [ "$docker_group_added" = 1 ]; then
     # A restart stops a running job. Write .env only just before the restart,
     # so that Ctrl-C here leaves a change that a rerun applies.
     waited=0
@@ -338,10 +489,10 @@ for ((i=1; i<=RUNNER_COUNT; i++)); do
       waited=1
       sleep 10
     done
-    cat "$env_new" >"$dir/.env"
+    as_runner tee "$dir/.env" <"$env_new" >/dev/null
     sudo systemctl restart "$(cat "$dir/.service")"
   fi
-  rm -f "$env_new"
+  rm -f "$env_old" "$env_new"
 done
 unset REG_TOKEN
 
@@ -349,10 +500,10 @@ echo '== Watchdog =='
 state=/var/lib/github-runner-watchdog
 sudo install -d -m 700 "$state"
 check_token() {
-  curl -s -o /dev/null -w '%{http_code}' \
-    -H "Authorization: Bearer $1" \
+  # The token goes through stdin, so it does not show in the process list.
+  curl -s -o /dev/null -w '%{http_code}' -H @- \
     -H 'Accept: application/vnd.github+json' \
-    "https://api.github.com/$SCOPE/actions/runners?per_page=1"
+    "https://api.github.com/$SCOPE/actions/runners?per_page=1" <<<"Authorization: Bearer $1"
 }
 # Check a new token before it is saved, so a bad paste is never stored.
 if sudo test -s "$state/token"; then
@@ -375,7 +526,7 @@ unset token
 
 config=$(mktemp)
 printf 'SCOPE=%q\nRUNNER_PREFIX=%q\nRUNNER_COUNT=%q\nRUNNER_HOME=%q\n' \
-  "$SCOPE" "$RUNNER_PREFIX" "$RUNNER_COUNT" "$HOME" >"$config"
+  "$SCOPE" "$RUNNER_PREFIX" "$RUNNER_COUNT" "$RUNNER_HOME" >"$config"
 sudo install -m 600 "$config" /etc/github-runners.conf
 rm -f "$config"
 sudo install -m 755 "$HERE/runner-watchdog.sh" /usr/local/sbin/github-runner-watchdog

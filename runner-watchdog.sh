@@ -29,11 +29,12 @@ timeout 60 /usr/local/sbin/github-runner-cleanup --check || log 'Disk check fail
 
 test -s "$TOKEN_FILE" || { log "Missing token at $TOKEN_FILE"; exit 1; }
 
-response=$(curl -sS --max-time 20 -w '\n%{http_code}' \
-  -H "Authorization: Bearer $(tr -d '[:space:]' <"$TOKEN_FILE")" \
+# The token goes through stdin, so it does not show in the process list.
+response=$(curl -sS --max-time 20 -w '\n%{http_code}' -H @- \
   -H 'Accept: application/vnd.github+json' \
   -H 'X-GitHub-Api-Version: 2022-11-28' \
-  "https://api.github.com/$SCOPE/actions/runners?per_page=100" 2>/dev/null) || {
+  "https://api.github.com/$SCOPE/actions/runners?per_page=100" 2>/dev/null \
+  <<<"Authorization: Bearer $(tr -d '[:space:]' <"$TOKEN_FILE")") || {
     log 'GitHub API unreachable; skipping check'
     exit 0
   }

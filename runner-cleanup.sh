@@ -50,6 +50,7 @@ BUILD_CACHE_KEEP_GB=${BUILD_CACHE_KEEP_GB:-auto}
 EMERGENCY_COOLDOWN_MIN=${EMERGENCY_COOLDOWN_MIN:-15}
 TOOL_CACHE_DIR=${TOOL_CACHE_DIR:-}
 TMP_DIR=${TMP_DIR:-/tmp}
+JOB_TMP_DIR=${JOB_TMP_DIR:-}             # the TMPDIR of the jobs, if it is not TMP_DIR
 STATE_DIR=${STATE_DIR:-}
 WEBHOOK_FILE=${WEBHOOK_FILE:-/var/lib/github-runner-watchdog/disk-webhook}
 DOCKER_STEPS=${DOCKER_STEPS:-1}
@@ -101,6 +102,8 @@ safe_path() {
 for v in RUNNER_HOME TMP_DIR STATE_DIR; do
   safe_path "${!v}" || die "$v must be an absolute path without spaces, . or .., or a trailing /"
 done
+[ -z "$JOB_TMP_DIR" ] || safe_path "$JOB_TMP_DIR" || die 'JOB_TMP_DIR must be empty or an absolute path without spaces, . or .., or a trailing /'
+[[ -z "$JOB_TMP_DIR" || "$RUNNER_HOME/" != "$JOB_TMP_DIR"/* ]] || die "RUNNER_HOME $RUNNER_HOME is in JOB_TMP_DIR"
 [ -d "$RUNNER_HOME" ] || die "RUNNER_HOME $RUNNER_HOME is not a folder"
 
 # "auto": <percent> of the size of the filesystem of <path>, within <min>..<max> GB.
@@ -183,8 +186,8 @@ busy() {
 }
 
 # Guard for every delete. A path must be strictly under one of the expected
-# roots: the runner folder in work (CUR_RUNNER) or a folder in it, TMP_DIR, or
-# ~/.cache. Directly in a runner folder only old runner versions qualify, and
+# roots: the runner folder in work (CUR_RUNNER) or a folder in it, TMP_DIR,
+# JOB_TMP_DIR, or ~/.cache. Directly in a runner folder only old runner versions qualify, and
 # directly in _work only _update.
 guard() {
   local root=$1 path=$2 rel name expect
@@ -192,6 +195,8 @@ guard() {
     expect="$(readlink -f -- "$CUR_RUNNER")${root#"$CUR_RUNNER"}"
   elif [ "$root" = "$TMP_DIR" ]; then
     expect=$(readlink -f -- "$TMP_DIR")
+  elif [ -n "$JOB_TMP_DIR" ] && [ "$root" = "$JOB_TMP_DIR" ]; then
+    expect=$JOB_TMP_DIR
   elif [ "$root" = "$RUNNER_HOME/.cache" ]; then
     expect="$(readlink -f -- "$RUNNER_HOME")/.cache"
   else
@@ -419,10 +424,18 @@ emergency_runner() {
   prune_files "$1/_work/_temp" -mmin +60
 }
 
+# prune_tmp <minutes>: the old files of the runner user in the temporary folders.
+prune_tmp() {
+  local dir
+  for dir in "$TMP_DIR" ${JOB_TMP_DIR:+"$JOB_TMP_DIR"}; do
+    prune_files "$dir" ! -path "$dir/systemd-private-*" -user "$RUNNER_USER" -mmin +"$1"
+  done
+}
+
 normal_pass() {
   log "-- normal pass: ${#RUNNERS[@]} runner folders from RUNNER_DIRS=$RUNNER_DIRS"
   each_idle_runner normal_runner
-  prune_files "$TMP_DIR" ! -path "$TMP_DIR/systemd-private-*" -user "$RUNNER_USER" -mmin +$((TMP_MAX_AGE_DAYS * 1440))
+  prune_tmp $((TMP_MAX_AGE_DAYS * 1440))
   docker_pass normal
 }
 
@@ -430,7 +443,7 @@ emergency_pass() {
   log '-- emergency pass'
   if [ "$DRY_RUN" = 0 ]; then touch "$STATE_DIR/last-emergency"; fi
   each_idle_runner emergency_runner
-  prune_files "$TMP_DIR" ! -path "$TMP_DIR/systemd-private-*" -user "$RUNNER_USER" -mmin +1440
+  prune_tmp 1440
   go_cache
   docker_pass emergency
 }
