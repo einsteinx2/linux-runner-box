@@ -58,7 +58,7 @@ The NAS needs ZFS, nftables, and a kernel with the module `nvmet-tcp`. The kerne
 - `--apply` marks a new volume with the ZFS property `runner-storage:host`. It refuses an existing volume that does not belong to this host. It also refuses to give a host another volume while the old export exists: shut down the runner host, run `--remove`, then run `--apply`.
 - To make the volume larger, raise `STORAGE_SIZE`, run `--apply` again, and run `sudo xfs_growfs <DATA_DIR>` on the runner host. XFS cannot shrink.
 - `--apply` on a running export interrupts the storage for about 10 seconds. Running jobs wait, and the connection comes back.
-- A restart or a reload of `nftables.service` loads the rules of the storage card again. If you run `nft -f /etc/nftables.conf` by hand and that file has `flush ruleset`, the rules are gone. Then run `sudo systemctl reload runner-storage-target@<name>`.
+- A start, a reload, or a stop of `nftables.service` deletes the rules of the storage card and then loads them again. The export keeps running, so for a moment nothing filters its port and the storage card. If the rules do not load, the export stops, and systemd tries again every 10 seconds until they do. `systemctl status runner-storage-target@<name>` shows the error. If you run `nft -f /etc/nftables.conf` by hand and that file has `flush ruleset`, the rules are gone. Then run `sudo systemctl reload runner-storage-target@<name>`.
 
 ## The runner host
 

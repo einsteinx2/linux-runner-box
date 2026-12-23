@@ -18,6 +18,8 @@
 #   - the nftables table "inet runner_storage_<name>". It filters only the
 #     network card STORAGE_TARGET_IFACE and the exported port. Your other rules
 #     stay as they are.
+#   - /etc/systemd/system/nftables.service.d/runner-storage.conf, which loads the
+#     tables of all exports again each time nftables.service deletes them
 #
 # The volume gets sync=disabled: after a power failure it can lose the last few
 # seconds of writes. Use it only for data that can be rebuilt.
@@ -65,6 +67,7 @@ SERIAL=${VOLUME_UUID//-/}
 SERIAL=${SERIAL:0:20}
 TABLE="runner_storage_${STORAGE_NAME//-/_}"
 UNIT="runner-storage-target@$STORAGE_NAME.service"
+NFTABLES_DROP_IN=/etc/systemd/system/nftables.service.d/runner-storage.conf
 ZVOL_DEV="/dev/zvol/$STORAGE_ZVOL"
 OWNER_PROPERTY=runner-storage:host   # marks the volume with the runner host that it belongs to
 SUBSYS="$NVMET/subsystems/$NQN"
@@ -99,9 +102,6 @@ unit_file() {
 Description=Export the storage volume of runner host %i over NVMe/TCP
 After=zfs-volumes.target zfs-mount.service nftables.service network-online.target
 Wants=network-online.target
-# A restart or a reload of nftables deletes the rules of this unit. Load them again.
-PartOf=nftables.service
-ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
@@ -115,6 +115,19 @@ RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
+EOF
+}
+
+# A start, a reload, and a stop of nftables.service delete the rules of the
+# exports, which keep running. "-": a failure here must not stop nftables.
+# --firewall stops an export that does not get its rules.
+nftables_drop_in() {
+  local load="-/bin/sh -c 'for c in /etc/runner-storage/*.conf; do [ ! -e \"\$\$c\" ] || $SELF \"\$\$c\" --firewall; done'"
+  cat <<EOF
+[Service]
+ExecStartPost=$load
+ExecReload=$load
+ExecStopPost=$load
 EOF
 }
 
@@ -276,6 +289,7 @@ plan() {
   } | write_file "$saved" 644
   if [ "$(readlink -f "$0")" != "$SELF" ]; then run install -m 755 "$0" "$SELF"; fi
   unit_file | write_file "$UNIT_FILE" 644
+  nftables_drop_in | write_file "$NFTABLES_DROP_IN" 644
   echo '  The unit loads these firewall rules:'
   firewall_rules | sed 's/^/    /'
   run systemctl daemon-reload
@@ -300,11 +314,21 @@ case "$MODE" in
   --status) status ;;
   --start) start ;;
   --stop) stop ;;
-  --firewall) firewall_rules | nft -f - ;;
+  --firewall)
+    # The restart stops the export. It starts only after its rules load, and systemd tries again.
+    if ! firewall_rules | nft -f -; then
+      systemctl --no-block try-restart "$UNIT"
+      die "the firewall rules of $STORAGE_NAME did not load, so its export stops until they do"
+    fi
+    ;;
   --remove)
     systemctl disable --now "$UNIT"
     nft delete table inet "$TABLE" 2>/dev/null || true
     rm -f "/etc/runner-storage/$STORAGE_NAME.conf"
+    if ! ls /etc/runner-storage/*.conf >/dev/null 2>&1; then
+      rm -f "$NFTABLES_DROP_IN"
+      systemctl daemon-reload
+    fi
     echo "The volume $STORAGE_ZVOL and its data are still there."
     echo "NOTE: the firewall rules of $STORAGE_TARGET_IFACE are gone. Remove that network card from the NAS if nothing uses it."
     ;;
