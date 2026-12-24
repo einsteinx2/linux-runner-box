@@ -37,7 +37,7 @@ To set up a new machine over SSH from your own machine in one command, see [A ne
 
 A rerun of the script on a machine that it set up before is also the upgrade path. It installs the new parts and adds the hook lines to each runner's `.env`. It restarts a runner only when its `.env` changed and it runs no job; for a busy runner, it waits until the job ends.
 
-In an earlier version, you edited the settings at the top of `setup-runner-linux.sh`. Before you upgrade such a machine, copy each value that you changed to `runner.conf`.
+In an earlier version, you edited the settings at the top of `setup-runner-linux.sh`. Before you upgrade such a machine, copy each value that you changed to `runner.conf`. `RUNNER_PREFIX` and `LABELS` have no default now: if you did not set them, copy them from the old version of the script, so that the runners keep their names.
 
 ## A new host in one command
 

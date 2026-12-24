@@ -42,8 +42,8 @@ set -euo pipefail
 RUNNER_URL="https://github.com/YOUR_ORG"   # org URL, or https://github.com/OWNER/REPO
 SCOPE="orgs/YOUR_ORG"                      # API path matching RUNNER_URL: orgs/ORG or repos/OWNER/REPO
 RUNNER_COUNT=8
-RUNNER_PREFIX="cachyos-sff-"
-LABELS="self-hosted,Linux,X64,home-linux,cachyos-sff"
+RUNNER_PREFIX=""                           # required, ends in -, e.g. "box-"; the runners are box-1, box-2, ...
+LABELS=""                                  # required, e.g. "self-hosted,Linux,X64"
 CACHE_DIR="/var/cache/github-runners"      # shared cache, exported to jobs as RUNNER_SHARED_CACHE
 EXTRA_APT_PACKAGES=""                      # space-separated, e.g. "sqlite3 imagemagick"
 # Disk space (see "Disk space" in README.md). The ages are in runner-cleanup.sh.
@@ -67,6 +67,7 @@ RUNNER_COUNT="${1:-$RUNNER_COUNT}"
 [[ "$RUNNER_COUNT" =~ ^[1-9][0-9]*$ ]] || {
   echo "Usage: $0 [runner-count]  (RUNNER_COUNT must be a positive integer)" >&2; exit 1
 }
+[[ -n "$RUNNER_PREFIX" && "$LABELS" =~ [^,[:space:]] ]] || { echo 'Set RUNNER_PREFIX and LABELS in runner.conf (see hosts/example.conf)' >&2; exit 1; }
 [[ "$RUNNER_PREFIX" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*-$ ]] || { echo 'RUNNER_PREFIX must be a name ending in -' >&2; exit 1; }
 [[ "$SCOPE" =~ ^(repos/[^/]+/[^/]+|orgs/[^/]+)$ ]] || { echo 'SCOPE must be orgs/ORG or repos/OWNER/REPO' >&2; exit 1; }
 [[ "$RUNNER_URL" == "https://github.com/${SCOPE#repos/}" || "$RUNNER_URL" == "https://github.com/${SCOPE#orgs/}" ]] || {
@@ -125,6 +126,18 @@ for unit in /etc/systemd/system/actions.runner.*."$RUNNER_PREFIX"[0-9]*.service;
     echo "${unit##*/} belongs to another user than $RUNNER_USER. Remove that runner first: in its folder, run \"sudo ./svc.sh uninstall\" and \"./config.sh remove\"." >&2; exit 1
   }
 done
+# The setup keeps the name of each registered runner, but the watchdog looks for RUNNER_PREFIX.
+if [ -d "$RUNNER_HOME" ]; then
+  registered=$(sudo find "$RUNNER_HOME" -mindepth 2 -maxdepth 2 -type f -path '*/actions-runner-[0-9]*/.runner')
+  while IFS= read -r file; do
+    [[ "$file" =~ /actions-runner-([0-9]+)/\.runner$ ]] || continue
+    name="$RUNNER_PREFIX${BASH_REMATCH[1]}"
+    old=$(sudo sed -n 's/.*"agentName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file")
+    [ "$old" = "$name" ] || {
+      echo "$file has the runner name \"$old\", not \"$name\". Set RUNNER_PREFIX in runner.conf to the prefix of the present names." >&2; exit 1
+    }
+  done <<<"$registered"
+fi
 { grep -q '^ID=debian$' /etc/os-release && grep -q '^VERSION_ID="\?13"\?$' /etc/os-release; } || {
   echo 'Debian 13 required' >&2; exit 1
 }
