@@ -9,14 +9,16 @@
 #
 # Installed by setup-runner-linux.sh as /usr/local/sbin/github-runner-watchdog
 # and run as root by github-runner-watchdog.timer every two minutes.
-# Only runners named $RUNNER_PREFIX1..$RUNNER_PREFIX$RUNNER_COUNT are touched.
+# Only the runners $RUNNER_PREFIX<id> for the ids in RUNNER_IDS are touched.
 set -euo pipefail
 
 STRIKES=2
 STATE_DIR=/var/lib/github-runner-watchdog
 TOKEN_FILE="$STATE_DIR/token"
 # shellcheck source=/dev/null
-source /etc/github-runners.conf   # SCOPE, RUNNER_PREFIX, RUNNER_COUNT, RUNNER_HOME
+source /etc/github-runners.conf   # SCOPE, RUNNER_PREFIX, RUNNER_IDS, RUNNER_HOME
+# The settings of an older setup have RUNNER_COUNT.
+RUNNER_IDS=${RUNNER_IDS:-$(seq -s ' ' 1 "${RUNNER_COUNT:-0}")}
 log() { logger -t github-runner-watchdog "$*"; }
 
 mkdir -p "$STATE_DIR"
@@ -46,7 +48,7 @@ if [ "$code" != 200 ]; then
   exit 0
 fi
 
-for ((i=1; i<=RUNNER_COUNT; i++)); do
+for i in $RUNNER_IDS; do
   name="$RUNNER_PREFIX$i"
   strikes_file="$STATE_DIR/$name.strikes"
   service_file="$RUNNER_HOME/actions-runner-$i/.service"

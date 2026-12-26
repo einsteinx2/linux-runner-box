@@ -29,7 +29,7 @@ The cleanup trims the Go build cache only in an emergency pass. Nothing trims `~
 To set up a new machine over SSH from your own machine in one command, see [A new host in one command](#a-new-host-in-one-command). To do it on the machine itself:
 
 1. Install Debian 13 with a normal user that has sudo, and enable SSH. For a VM, enable autostart in the hypervisor.
-2. Clone this repo onto the machine and copy `hosts/example.conf` to `runner.conf` next to `setup-runner-linux.sh`. Set `RUNNER_URL`, `SCOPE`, `RUNNER_COUNT`, `RUNNER_PREFIX`, and `LABELS`. You can also set each other variable from the top of `setup-runner-linux.sh`, for example the disk settings of [Disk space](#disk-space). git ignores `runner.conf`.
+2. Clone this repo onto the machine and copy `hosts/example.conf` to `runner.conf` next to `setup-runner-linux.sh`. Set `RUNNER_URL`, `SCOPE`, `RUNNER_COUNT` (or [groups](#runner-groups)), `RUNNER_PREFIX`, and `LABELS`. You can also set each other variable from the top of `setup-runner-linux.sh`, for example the disk settings of [Disk space](#disk-space). git ignores `runner.conf`.
 3. From another machine, create a fine-grained PAT with only **Self-hosted runners: Read-only** (org runners) or **Administration: Read-only** (repo runners).
 4. From another machine, get a runner registration token from *Settings → Actions → Runners → New self-hosted runner*. It is valid for one hour and registers all runners.
 5. On the machine, run `./setup-runner-linux.sh` as the normal user and paste the two tokens when prompted (or pass `REG_TOKEN=... WATCHDOG_TOKEN=...`). A rerun keeps the registered runners 1 to `RUNNER_COUNT` and the stored PAT.
@@ -180,7 +180,30 @@ The setup does not move runner data, so it refuses to change `DATA_DIR` or `RUNN
 4. If the place of the shared cache changes, move the cache (`sudo mv -T <old folder> <new folder>`) or delete it. Its folder is `DATA_DIR/cache`, or `CACHE_DIR` on a host with no `DATA_DIR`.
 5. Run the setup again. It gives the caches to the new user before it starts the runners.
 
+## Runner groups
+
+By default, all runners of a host have the labels of `LABELS`. To give some runners other labels, replace `RUNNER_COUNT` with one `GROUP` line for each group: `GROUP=<name>:<count>:<labels>`. The lines have the format of the macOS version of this repository.
+
+```sh
+RUNNER_PREFIX=box-
+LABELS=self-hosted,Linux,X64
+GROUP=:10:build
+GROUP=light:5:light
+```
+
+- Each runner gets the labels of `LABELS` and the labels of its group. A label that only some runners must have goes into the group, not into `LABELS`.
+- The runners of group `G` are `<prefix>G-1`, `<prefix>G-2`, and so on, in `actions-runner-G-1`, `actions-runner-G-2`, and so on. The example gives `box-1` to `box-10` with `self-hosted,Linux,X64,build`, and `box-light-1` to `box-light-5` with `self-hosted,Linux,X64,light`.
+- One group can have no name. Its runners have the names and the folders of `RUNNER_COUNT`, so a host that you set up before keeps its runners when you add a group. The script refuses to drop all of them. If you want that, run it with `REMOVE_UNNAMED=yes`.
+- The script removes a runner of a named group only if it set up that runner itself (the file `.runner-box-id` in its folder).
+- A name starts with a lower-case letter, and then has only lower-case letters, digits, and `-`. The labels can be empty. Write no space in the line.
+- No other host may have a prefix that starts with `<prefix>G-`: its runners would have the same names. GitHub refuses a new runner of a group if it knows the name already. To replace the old one, for example after you lost the disk, run the script with `REPLACE_NAMED=yes`.
+- The script does not change the labels of a runner that is registered already. Change them on GitHub, or remove the runner and run the script again.
+
+A group is useful for small jobs that mostly wait: they do not take the place of a build job, and each one costs little memory.
+
 ## Changing the number of runners
+
+With `GROUP` lines, change the counts in the settings file and run `./setup-runner-linux.sh` again: it adds the missing runners and removes those that no group wants. The rest of this section is for `RUNNER_COUNT`.
 
 Run `./setup-runner-linux.sh <count>` on the machine, or edit `RUNNER_COUNT` in `runner.conf` and run the script again. The script keeps runners 1 to `<count>`, adds the missing runners, and removes the runners with a higher number.
 

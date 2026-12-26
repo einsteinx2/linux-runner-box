@@ -11,9 +11,10 @@
 # overrides the values below. git ignores it, so git pull never touches it.
 #
 # Usage: ./setup-runner-linux.sh [runner-count]
-# A rerun reconciles the host to the runner count: it adds the missing runners
-# and removes the runners with a number above the count. The argument
-# overrides RUNNER_COUNT below for one run; it is not saved.
+# A rerun reconciles the host to the runner count, or to the GROUP lines of
+# runner.conf: it adds the missing runners and removes the runners that the
+# settings do not want. The argument overrides RUNNER_COUNT below for one run;
+# it is not saved, and it does not work with GROUP lines.
 #
 # Registration token: generate it on your own machine, not here.
 #   Org:  Settings -> Actions -> Runners -> New self-hosted runner
@@ -41,7 +42,7 @@ set -euo pipefail
 # ---- defaults; set your own values in runner.conf ----------------------------
 RUNNER_URL="https://github.com/YOUR_ORG"   # org URL, or https://github.com/OWNER/REPO
 SCOPE="orgs/YOUR_ORG"                      # API path matching RUNNER_URL: orgs/ORG or repos/OWNER/REPO
-RUNNER_COUNT=8
+RUNNER_COUNT=""                            # empty: 8. For runners with different labels, use GROUP lines (see README.md)
 RUNNER_PREFIX=""                           # required, ends in -, e.g. "box-"; the runners are box-1, box-2, ...
 LABELS=""                                  # required, e.g. "self-hosted,Linux,X64"
 CACHE_DIR="/var/cache/github-runners"      # shared cache, exported to jobs as RUNNER_SHARED_CACHE
@@ -62,13 +63,26 @@ if [ -e "$HERE/runner.conf" ]; then
   # shellcheck source=/dev/null
   source "$HERE/runner.conf"
 fi
+# shellcheck source=runner-groups.sh
+source "$HERE/runner-groups.sh"
 
-RUNNER_COUNT="${1:-$RUNNER_COUNT}"
-[[ "$RUNNER_COUNT" =~ ^[1-9][0-9]*$ ]] || {
-  echo "Usage: $0 [runner-count]  (RUNNER_COUNT must be a positive integer)" >&2; exit 1
-}
+GROUP_LINES=()
+if [ -e "$HERE/runner.conf" ]; then
+  read_group_lines "$HERE/runner.conf" || { echo "runner.conf has a bad line: $GROUP_ERROR" >&2; exit 1; }
+fi
+if [ "${#GROUP_LINES[@]}" -gt 0 ]; then
+  [ $# -eq 0 ] || { echo 'runner.conf has GROUP lines: change the counts there, not with an argument' >&2; exit 1; }
+  [ -z "$RUNNER_COUNT" ] || { echo "runner.conf has RUNNER_COUNT and GROUP lines. Replace RUNNER_COUNT with GROUP=:$RUNNER_COUNT:<labels>" >&2; exit 1; }
+else
+  RUNNER_COUNT="${1:-${RUNNER_COUNT:-8}}"
+  [[ "$RUNNER_COUNT" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Usage: $0 [runner-count]  (RUNNER_COUNT must be a positive integer)" >&2; exit 1
+  }
+  GROUP_LINES=(":$RUNNER_COUNT:")
+fi
 [[ -n "$RUNNER_PREFIX" && "$LABELS" =~ [^,[:space:]] ]] || { echo 'Set RUNNER_PREFIX and LABELS in runner.conf (see hosts/example.conf)' >&2; exit 1; }
 [[ "$RUNNER_PREFIX" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*-$ ]] || { echo 'RUNNER_PREFIX must be a name ending in -' >&2; exit 1; }
+build_wanted || { echo "runner.conf has a bad value: $GROUP_ERROR" >&2; exit 1; }
 [[ "$SCOPE" =~ ^(repos/[^/]+/[^/]+|orgs/[^/]+)$ ]] || { echo 'SCOPE must be orgs/ORG or repos/OWNER/REPO' >&2; exit 1; }
 [[ "$RUNNER_URL" == "https://github.com/${SCOPE#repos/}" || "$RUNNER_URL" == "https://github.com/${SCOPE#orgs/}" ]] || {
   echo 'RUNNER_URL and SCOPE do not match' >&2; exit 1
@@ -120,24 +134,29 @@ if [ -r /etc/github-runner-disk.conf ]; then
     echo "This host is set up with $old. This script does not move the runner data (see \"Changing these settings later\" in README.md)." >&2; exit 1
   }
 fi
-for unit in /etc/systemd/system/actions.runner.*."$RUNNER_PREFIX"[0-9]*.service; do
+for unit in /etc/systemd/system/actions.runner.*."$RUNNER_PREFIX"*.service; do
   [ -e "$unit" ] || continue
+  id=${unit##*."$RUNNER_PREFIX"}
+  is_ours "${id%.service}" || continue
   grep -qx "User=$RUNNER_USER" "$unit" || {
     echo "${unit##*/} belongs to another user than $RUNNER_USER. Remove that runner first: in its folder, run \"sudo ./svc.sh uninstall\" and \"./config.sh remove\"." >&2; exit 1
   }
 done
 # The setup keeps the name of each registered runner, but the watchdog looks for RUNNER_PREFIX.
 if [ -d "$RUNNER_HOME" ]; then
-  registered=$(sudo find "$RUNNER_HOME" -mindepth 2 -maxdepth 2 -type f -path '*/actions-runner-[0-9]*/.runner')
+  registered=$(sudo find "$RUNNER_HOME" -mindepth 2 -maxdepth 2 -type f -path '*/actions-runner-*/.runner')
   while IFS= read -r file; do
-    [[ "$file" =~ /actions-runner-([0-9]+)/\.runner$ ]] || continue
-    name="$RUNNER_PREFIX${BASH_REMATCH[1]}"
+    id=${file%/.runner}
+    id=${id##*/actions-runner-}
+    is_ours "$id" || continue
+    name="$RUNNER_PREFIX$id"
     old=$(sudo sed -n 's/.*"agentName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file")
     [ "$old" = "$name" ] || {
       echo "$file has the runner name \"$old\", not \"$name\". Set RUNNER_PREFIX in runner.conf to the prefix of the present names." >&2; exit 1
     }
   done <<<"$registered"
 fi
+plan_runners "$RUNNER_HOME" || { echo "$PLAN_ERROR" >&2; exit 1; }
 { grep -q '^ID=debian$' /etc/os-release && grep -q '^VERSION_ID="\?13"\?$' /etc/os-release; } || {
   echo 'Debian 13 required' >&2; exit 1
 }
@@ -250,7 +269,7 @@ is_busy() {
   pgrep -u "$RUNNER_UID" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null
 }
 any_busy() {
-  pgrep -u "$RUNNER_UID" -f '/actions-runner-[0-9]+/bin[^/]*/Runner\.Worker' >/dev/null
+  pgrep -u "$RUNNER_UID" -f '/actions-runner-[a-z0-9-]+/bin[^/]*/Runner\.Worker' >/dev/null
 }
 
 # auto_gb <value> <percent> <min> <max> <path>: runner-cleanup.sh has the same rule.
@@ -361,14 +380,10 @@ fi
 find "$HOME/.cache" -maxdepth 1 -type f -regex ".*/actions-runner-linux-$ARCH-[0-9.]+\.tar\.gz\(\.part\)?" ! -name "$asset" -delete
 
 echo '== Runners =='
-# Remove the runners with a number above RUNNER_COUNT.
-extras=()
-for dir in "$RUNNER_HOME"/actions-runner-*; do
-  [ -d "$dir" ] || continue
-  i=${dir##*/actions-runner-}
-  [[ "$i" =~ ^[0-9]+$ ]] || continue
-  if ((10#$i > RUNNER_COUNT)); then extras+=("$i"); fi
-done
+# Remove the runners that the settings do not want.
+# The plan of the start can miss a home that this user could not read then.
+plan_runners "$RUNNER_HOME" || { echo "$PLAN_ERROR" >&2; exit 1; }
+extras=("${EXTRAS[@]}")
 
 # run_config <token> <config.sh arguments...>: runs config.sh in the current
 # folder as the runner user. The token goes through stdin and the environment,
@@ -389,7 +404,7 @@ stop_if_busy() {
 }
 
 if [ "${#extras[@]}" -gt 0 ]; then
-  echo "Runners above the count of $RUNNER_COUNT, to remove: ${extras[*]/#/$RUNNER_PREFIX}"
+  echo "Runners that the settings do not want, to remove: ${extras[*]/#/$RUNNER_PREFIX}"
 fi
 
 # Check all the extra runners before the script removes a runner.
@@ -432,7 +447,7 @@ done
 unset REMOVE_TOKEN
 
 need_token=0
-for ((i=1; i<=RUNNER_COUNT; i++)); do
+for i in "${WANTED_IDS[@]}"; do
   [ -f "$RUNNER_HOME/actions-runner-$i/.runner" ] || need_token=1
 done
 if [ "$need_token" = 1 ] && [ -z "${REG_TOKEN:-}" ]; then
@@ -452,7 +467,8 @@ if [ -n "$JOB_TMP_DIR" ]; then
   managed_env+=("TMPDIR=$JOB_TMP_DIR")
 fi
 
-for ((i=1; i<=RUNNER_COUNT; i++)); do
+for k in "${!WANTED_IDS[@]}"; do
+  i=${WANTED_IDS[k]}
   name="$RUNNER_PREFIX$i"
   dir="$RUNNER_HOME/actions-runner-$i"
   if [ -f "$dir/.runner" ]; then
@@ -460,9 +476,16 @@ for ((i=1; i<=RUNNER_COUNT; i++)); do
   else
     test -n "${REG_TOKEN:-}" || { echo 'Registration token is empty' >&2; exit 1; }
     as_runner mkdir -p "$dir"
+    # A runner of a group never replaces one that GitHub knows: with the group
+    # in it, the name can be the one of a runner of another host.
+    replace=(--replace)
+    if [[ "$i" == *[!0-9]* ]]; then
+      as_runner tee "$dir/$MARKER" <<<"$i" >/dev/null
+      if [ "${REPLACE_NAMED:-}" != yes ]; then replace=(); fi
+    fi
     as_runner tar xz -C "$dir" <"$TARBALL"
     (cd "$dir" && run_config "$REG_TOKEN" --url "$RUNNER_URL" --name "$name" \
-      --labels "$LABELS" --work _work --unattended --replace)
+      --labels "${WANTED_LABELS[k]}" --work _work --unattended "${replace[@]}")
   fi
 
   # The runner reads .env at its start and passes it to every job.
@@ -537,12 +560,13 @@ printf '%s' "$token" | sudo tee "$state/token" >/dev/null
 sudo chmod 600 "$state/token"
 unset token
 
+# The script before its settings: it also reads the settings of an older version.
+sudo install -m 755 "$HERE/runner-watchdog.sh" /usr/local/sbin/github-runner-watchdog
 config=$(mktemp)
-printf 'SCOPE=%q\nRUNNER_PREFIX=%q\nRUNNER_COUNT=%q\nRUNNER_HOME=%q\n' \
-  "$SCOPE" "$RUNNER_PREFIX" "$RUNNER_COUNT" "$RUNNER_HOME" >"$config"
+printf 'SCOPE=%q\nRUNNER_PREFIX=%q\nRUNNER_IDS=%q\nRUNNER_HOME=%q\n' \
+  "$SCOPE" "$RUNNER_PREFIX" "${WANTED_IDS[*]}" "$RUNNER_HOME" >"$config"
 sudo install -m 600 "$config" /etc/github-runners.conf
 rm -f "$config"
-sudo install -m 755 "$HERE/runner-watchdog.sh" /usr/local/sbin/github-runner-watchdog
 for unit in github-runner-watchdog.service github-runner-watchdog.timer; do
   sudo install -m 644 "$HERE/$unit" "/etc/systemd/system/$unit"
 done
